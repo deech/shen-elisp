@@ -1,11 +1,78 @@
-;; [[file:shen-elisp.org::*License][License:1]]
 ;; -*- lexical-binding: t -*-
+;; [[file:shen-elisp.org::*License][License:1]]
 ;; Copyright (c) 2015-2026 Aditya Siram. All Rights Reserved.
 ;; BSD 3-Clause License: http://opensource.org/licenses/BSD-3-Clause
 ;; License:1 ends here
 
+
+;; Modifications
+;; - Fix warning and eval bug in `shen/internal/nset-element-at':  the new
+;;   code is simpler, uses simpler Emacs Lisp idioms.
+;;   - In Emacs Lisp, eval does not have access to local lexical variables
+;;     (ast)—even when you pass 't as its second argument—so trying to
+;;     evaluate a form containing the symbol ast throws a (void-variable ast)
+;;     error at runtime.
+;;     - In Emacs Lisp, eval is a regular function—not a special form that
+;;       captures the caller's stack frame—it has no way to see local lexical
+;;       variables from shen/internal/nset-element-at unless you explicitly
+;;       pass them in an alist ((list (cons 'ast ast))).
+;; - Fix warning and improve `shen/internal/find-all':
+;;   replace `dotimes' + `nth' with `dolist': eliminates repeated O(n) list
+;;   indexing while preserving the exact same traversal order and return value.
+;; - Fix warning, improve `shen/internal/list-containing-first-occurrence-of'
+;;   the same way.
+;; - Fix warning, improve `shen/internal/path-slice' the same way.
+;; - Fix warning, improve `shen/internal/partition', O(n2) to O(n).
+;; - Fix warning, improve `shen/internal/filter', O(n2) to O(n).
+;; - Fix warning & error: `shen/internal/apply-higher-order-function': in
+;;   elisp the CONDITION is un-evaluated as a symbol: they do not need to be
+;;   quoted.
+;; - Fix `shen/internal/apply-function-expression' the same way.
+;; - Fix/improve `shen/internal/make-lambda-expression': nreverse after
+;;   dotimes form, eliminating duplicate i and avoiding extra copying.
+;; - Fix `shen/internal/check-partial-application': replace ex with nil since
+;;   the caught error is not read and unquote 'error.
+;; - Fix `shen/start-of-function-chain': removed unused from-the-top variable.
+;; - Fix warning in `shen/internal/parse-ast' lambda unused args by prefixing
+;;   their names with underscore to indicate they are not used.
+;; - Same fix in `shen/internal/add-1+' and `shen/internal/nil-to-null'.
+;; - Fix unknown function warnings by adding declare-function forms for
+;;   `shen/arity' and `shen/output'.
+;; - Fix: `shen/*primitive-macros*' is now a defvar form.  Same for 6 others.
+;; - Fix: `shen/trap-error' macro: remote the quote on error
+;; - Fix: `shen/cond' macro: it was generating clauses that turned bare
+;;   symbols into quoted ones (making always-true clauses)
+;; - Fix: `shen/let': prevent warning about unused variable.
+;; - Fix: `shen/lambda': prevent warning about unused variable.
+;; - Fix: `shen/internal/parse-ast': prevent warning about unused variable.
+;; - Fix: `shen/kl-to-buffer' to always print special reader characters escaped.
+;;        Also fix line wrapping issues:
+;;        - In Shen's shen.external-symbols list, , (comma) is one of Shen's special tokens.
+;;        - In Emacs Lisp, a symbol named , is printed by prin1 as \,, so (quote \,)
+;;          prints as '|\,| (which pp-buffer reads as '\, and splits across lines as
+;;          '\ followed by \n    ,).
+;;        - When the Emacs Lisp reader reads '\ followed by a newline, it escaped the
+;;          newline (' ), and then sees , outside a backquote!
+;;        - Add (require 'pp)
+;; - Fix: `shen/trampoline-body' to prevent zero-arg trampolined functions to emit empty ignore declaration
+;; - Fix: `shen/internal/*performance-overrides*':
+;;        - removed Length and Current: they are not used,
+;;        - unused `shen/hash` Div argument  renamed _Div to prevent unused arg warnings.
+;; - Fix: `shen/internal/*dict-overrides*':
+;;        - `shen/shen.dict-fold' now let-binds NewAcc to prevent generating code
+;;          that would use a global NewAcc variable.
+;; - Fix: `shen/internal/*bugfix-overrides*':
+;;        - `shen/untrack' was not quoting shen/*tracking* in the shen/set form,
+;;          causing a runtime bug.
+;; - Fix: byte compilation error of `shen/shen\.dict-values': add (require 'subr-x) .
+
+;; ---------------------------------------------------------------------------
+;;; Code
+
 ;; [[file:shen-elisp.org::*Dependencies][Dependencies:1]]
 (require 'cl-macs)
+(require 'pp)                           ; use: `pp-buffer'
+(require 'subr-x)                       ; use: `hash-table-values'
 ;; Dependencies:1 ends here
 
 ;; [[file:shen-elisp.org::*Implementation Constants][Implementation Constants:1]]
@@ -62,7 +129,10 @@
 (defun shen/value (X)
   (condition-case ex
       (symbol-value (intern (concat shen/prefix (symbol-name X))))
-    ('error (error (format "%s has not been assigned" X)))))
+    (error
+     (princ (format "%s: %s has not been assigned"
+                    (error-message-string ex) X)))))
+
 ;; Assignments:1 ends here
 
 ;; [[file:shen-elisp.org::*KLambda Constants][KLambda Constants:1]]
@@ -93,27 +163,50 @@
 
 ;; [[file:shen-elisp.org::*Boolean Operations][Boolean Operations:3]]
 (defmacro shen/cond (&rest CASES)
-  (let* ((predicates-quoted-cases
+  (let* ((has-default nil)
+         (translated-cases
           (mapcar (lambda (predicate-result-pair)
-                    (list (if (shen/symbol-p (nth 0 predicate-result-pair))
-                              (list 'quote (nth 0 predicate-result-pair))
-                            (list 'shen/internal/shen->predicate (nth 0 predicate-result-pair)))
-                          (nth 1 predicate-result-pair)))
+                    (let ((pred (nth 0 predicate-result-pair))
+                          (body (nth 1 predicate-result-pair)))
+                      (cond
+                       ((memq pred '(shen/true true t))
+                        (setq has-default t)
+                        (list t body))
+                       ((shen/symbol-p pred)
+                        (list (list 'quote pred) body))
+                       (t
+                        (list (list 'shen/internal/shen->predicate pred) body)))))
                   CASES))
-         (fallthrough-added (append predicates-quoted-cases (list '(t (error "One of the cond predicates must be true."))))))
-    `(cond ,@fallthrough-added)))
+         (final-cases
+          (if has-default
+              translated-cases
+            (append translated-cases
+                    (list '(t (error "One of the cond predicates must be true.")))))))
+    `(cond ,@final-cases)))
 ;; Boolean Operations:3 ends here
 
 ;; [[file:shen-elisp.org::*Lambdas][Lambdas:3]]
 (defmacro shen/lambda (X Y)
+  ;; Args are: (var body)
   (if (eq X nil)
       `(lambda () ,Y)
-    `(lambda (,X) ,Y)))
+    `(lambda (,X)
+       ,@(unless (string-prefix-p "_" (symbol-name X))
+           `((ignore ,X)))
+       ,Y)))
+
 ;; Lambdas:3 ends here
 
 ;; [[file:shen-elisp.org::*Lets][Lets:2]]
 (defmacro shen/let (X Y Z)
-  `(let ((,X ,Y)) ,Z))
+  ;; like (var val body)
+  ;; in Shen KLambda, let is often used purely for sequencing side effects,
+  ;; evaluating  Y (the value) only and X is no present.  Prevent warning in Elisp.
+  `(let ((,X ,Y))
+     ,@(unless (string-prefix-p "_" (symbol-name X))
+         `((ignore ,X)))
+     ,Z))
+
 ;; Lets:2 ends here
 
 ;; [[file:shen-elisp.org::*Defuns][Defuns:1]]
@@ -136,8 +229,7 @@
                   (let ((SoFar 't)
                         (InnerListsX (list X))
                         (InnerListsY (list Y))
-                        (FirstTime 't)
-                        (CurrentIndex 0))
+                        (FirstTime 't))
                     (while (and SoFar InnerListsX InnerListsY)
                       (let* ((CurrentListX (pop InnerListsX))
                              (CurrentListY (pop InnerListsY))
@@ -179,7 +271,7 @@
 ;; [[file:shen-elisp.org::*Other Generic Functions][Other Generic Functions:1]]
 (defmacro shen/freeze (X)
   `(function (lambda nil ,X)))
-(defsubst shen/type (X MyType) (declare (ignore MyType)) X)
+(defsubst shen/type (X _MyType) X)
 ;; Other Generic Functions:1 ends here
 
 ;; [[file:shen-elisp.org::*Lists][Lists:1]]
@@ -195,7 +287,7 @@
 
 ;; [[file:shen-elisp.org::*Strings][Strings:1]]
 (defun shen/str (X)
-  (cond ((null X) (error "null is not an atom in Shen; str cannot convert it to a string.~%"))
+  (cond ((null X) (error "null is not an atom in Shen; str cannot convert it to a string"))
         ((or (symbolp X) (functionp X)) (symbol-name X))
         ((numberp X) (number-to-string X))
         ((stringp X) X)
@@ -203,7 +295,7 @@
         ((eq X standard-input) "standard-input")
         ((eq X standard-output) "standard-output")
         (t
-         (error (format "%s is not an atom, stream or closure; str cannot convert it to a string." X)))))
+         (error "%s is not an atom, stream or closure; str cannot convert it to a string." X))))
 ;; Strings:1 ends here
 
 ;; [[file:shen-elisp.org::*Strings][Strings:2]]
@@ -229,7 +321,7 @@
               (list E)
             E)))
 (defmacro shen/trap-error (X F)
-  `(condition-case ex ,X ('error (funcall ,F ex))))
+  `(condition-case ex ,X (error (funcall ,F ex))))
 (defsubst shen/error-to-string (E) (format "%s" E))
 ;; Error Handling:1 ends here
 
@@ -420,26 +512,19 @@
 ;; [[file:shen-elisp.org::AST Setter][AST Setter]]
 (defun shen/internal/nset-element-at (path ast new-element)
   (if (not path)
-      (setf ast new-element)
-    (let ((place-fn)
-          (path (reverse path))
-          (make-place-fn
-           (lambda (path target)
-             (if (listp path)
-                 `(nthcdr ,path ,target)
-               `(nth ,path ,target)))))
-      (progn
-        (dotimes (current-index (length path) nil)
-          (setq place-fn
-                (funcall make-place-fn
-                         (nth current-index path)
-                         (if (= current-index 0)
-                             'ast
-                           place-fn))))
-        (if (or (consp new-element) (shen/symbol-p new-element))
-            (eval `(setf ,place-fn (quote ,new-element)) 't)
-          (eval `(setf ,place-fn ,new-element)) 't)
-        ast))))
+      new-element
+    (let ((path (reverse path))
+          (curr ast))
+      (while (cdr path)
+        (let ((step (pop path)))
+          (setq curr (if (listp step)
+                         (nthcdr (car step) curr)
+                       (nth step curr)))))
+      (let ((last-step (car path)))
+        (if (listp last-step)
+            (setcdr (nthcdr (1- (car last-step)) curr) new-element)
+          (setcar (nthcdr last-step curr) new-element)))
+      ast)))
 ;; AST Setter ends here
 
 ;; [[file:shen-elisp.org::*Find All][Find All:1]]
@@ -449,21 +534,20 @@
     (let ((lists-left-to-search `((() ,ast)))
           (found 'shen/not-found))
       (while lists-left-to-search
-        (let* ((search-candidate (car lists-left-to-search))
+        (let* ((search-candidate (pop lists-left-to-search))
                (search-candidate-path (nth 0 search-candidate))
-               (current-list (nth 1 search-candidate)))
-          (progn
-            (setq lists-left-to-search (cdr lists-left-to-search))
-            (dotimes (current-index (length current-list) nil)
-              (let ((current-element (nth current-index current-list))
-                    (current-path (cons current-index search-candidate-path)))
-                (if (equal X current-element)
-                    (if (consp found)
-                        (push current-path found)
-                      (setq found (list current-path)))
-                  (if (consp current-element)
-                      (push `(,current-path ,current-element)
-                            lists-left-to-search))))))))
+               (current-list (nth 1 search-candidate))
+               (current-index 0))
+          (dolist (current-element current-list)
+            (let ((current-path (cons current-index search-candidate-path)))
+              (if (equal X current-element)
+                  (if (consp found)
+                      (push current-path found)
+                    (setq found (list current-path)))
+                (when (consp current-element)
+                  (push `(,current-path ,current-element)
+                        lists-left-to-search))))
+            (setq current-index (1+ current-index)))))
       found)))
 ;; Find All:1 ends here
 
@@ -473,26 +557,23 @@
       'shen/not-found
     (let ((lists-left-to-search `((() ,ast)))
           (found 'shen/not-found))
-      (progn
-        (while (and lists-left-to-search (eq found 'shen/not-found))
-          (let* ((search-candidate (car lists-left-to-search))
-                 (search-candidate-path (nth 0 search-candidate))
-                 (current-list (nth 1 search-candidate))
-                 (current-list-length (length current-list)))
-            (if (funcall list-pred current-list)
-                (setq found search-candidate-path)
-              (progn
-                (setq lists-left-to-search
-                      (append
-                       (let ((reversed-lists-in-current-list))
-                         (dotimes (current-index current-list-length (reverse reversed-lists-in-current-list))
-                           (if (consp (nth current-index current-list))
-                               (setq reversed-lists-in-current-list
-                                     (cons (list (cons current-index search-candidate-path)
-                                                 (nth current-index current-list))
-                                           reversed-lists-in-current-list)))))
-                       (cdr lists-left-to-search)))))))
-        found))))
+      (while (and lists-left-to-search (eq found 'shen/not-found))
+        (let* ((search-candidate (car lists-left-to-search))
+               (search-candidate-path (nth 0 search-candidate))
+               (current-list (nth 1 search-candidate)))
+          (if (funcall list-pred current-list)
+              (setq found search-candidate-path)
+            (let ((reversed-lists-in-current-list nil)
+                  (current-index 0))
+              (dolist (elem current-list)
+                (when (consp elem)
+                  (push (list (cons current-index search-candidate-path) elem)
+                        reversed-lists-in-current-list))
+                (setq current-index (1+ current-index)))
+              (setq lists-left-to-search
+                    (append (nreverse reversed-lists-in-current-list)
+                            (cdr lists-left-to-search)))))))
+      found)))
 ;; Find Containing List:1 ends here
 
 ;; [[file:shen-elisp.org::*Path Utilities][Path Utilities:1]]
@@ -510,16 +591,18 @@
 (defun shen/internal/get-path-parent (path) (cdr path))
 
 (defun shen/internal/path-slice (path start &optional end)
-  (let ((start-to-end (nthcdr start path))
-        (res))
+  (let ((start-to-end (nthcdr start path)))
     (if end
-        (dotimes (i (- (if (< end (length path))
-                           end
-                         (length path))
-                       start)
-                    (nreverse res))
-          (push (nth i start-to-end) res))
+        (let ((remaining (- end start))
+              (curr start-to-end)
+              (res nil))
+          (while (and (> remaining 0) curr)
+            (push (pop curr) res)
+            (setq remaining (1- remaining)))
+          (nreverse res))
       start-to-end)))
+
+
 ;; Path Utilities:1 ends here
 
 ;; [[file:shen-elisp.org::*AST Modification][AST Modification:1]]
@@ -538,23 +621,28 @@
 
 ;; [[file:shen-elisp.org::*List Filtering][List Filtering:1]]
 (defun shen/internal/partition (pred Xs)
-  (let ((a)
-        (b))
-    (dotimes (i (length Xs) (list a b))
-      (push (nth i Xs)
-            (if (funcall pred (nth i Xs)) a b)))))
+  (let ((a nil)
+        (b nil))
+    (dolist (x Xs (list a b))
+      (if (funcall pred x)
+          (push x a)
+        (push x b)))))
 ;; List Filtering:1 ends here
+
 
 ;; [[file:shen-elisp.org::*List Filtering][List Filtering:2]]
 (defun shen/internal/filter (pred Xs &optional include-index)
-  (let ((accum))
-    (dotimes (i (length Xs) accum)
-      (if (funcall pred (nth i Xs))
-          (push (if include-index
-                    (list (nth i Xs) i)
-                  (nth i Xs))
-                accum)))))
+  (let ((accum nil)
+        (i 0))
+    (dolist (x Xs accum)
+      (when (funcall pred x)
+        (push (if include-index
+                  (list x i)
+                x)
+              accum))
+      (setq i (1+ i)))))
 ;; List Filtering:2 ends here
+
 
 ;; [[file:shen-elisp.org::*List Filtering][List Filtering:3]]
 (defun shen/internal/index-of (pred Xs)
@@ -679,7 +767,7 @@
 ;; Walking The AST:1 ends here
 
 ;; [[file:shen-elisp.org::Primitive Macros][Primitive Macros]]
-(setq shen/*primitive-macros*
+(defvar shen/*primitive-macros*
       '(shen/if
         shen/and
         shen/or
@@ -708,20 +796,20 @@
 
 (defun shen/internal/apply-higher-order-function (f args)
   (condition-case apply-ex (apply f args)
-    ('void-function
+    (void-function
      (shen/internal/apply-higher-order-function (shen/internal/prefix-symbol f) args))
-    ('wrong-number-of-arguments
-     (condition-case ex
+    (wrong-number-of-arguments
+     (condition-case nil
          (let ((arity (shen/internal/check-partial-application f (length args))))
            (if (= arity -1)
                (signal (car apply-ex) (cdr apply-ex))
-             (apply (eval (shen/internal/make-lambda-expression f arity (length args)) 't) args)))
-       ('wrong-number-of-arguments
+             (apply (eval (shen/internal/make-lambda-expression f arity (length args)) t) args)))
+       (wrong-number-of-arguments
         (shen/internal/apply-incrementally f args))))))
 
 (defun shen/internal/apply-function-expression (exp args)
-  (condition-case ex (apply exp args)
-    ('wrong-number-of-arguments (shen/internal/apply-incrementally exp args))))
+  (condition-case nil (apply exp args)
+    (wrong-number-of-arguments (shen/internal/apply-incrementally exp args))))
 
 (defun shen/internal/apply-partially (f args)
   (let ((arity (shen/internal/check-partial-application f (length args))))
@@ -732,16 +820,17 @@
 (defun shen/internal/make-lambda-expression (f arity num-args) ;; (ref:curried lambda)
   (let* ((all-args (let ((single-apply-args)
                          (blast-apply-args))
-                     (dotimes (i arity (list (reverse blast-apply-args)
-                                             (reverse single-apply-args)))
+                     (dotimes (i arity)
                        (push (intern (concat "A" (number-to-string i)))
                              (if (and num-args (< i num-args))
                                  blast-apply-args
-                               single-apply-args)))))
+                               single-apply-args)))
+                     (list (nreverse blast-apply-args)
+                           (nreverse single-apply-args))))
          (blast-apply-args (nth 0 all-args))
          (single-apply-args (nth 1 all-args))
          (expression `(apply (function ,f) (list ,@(append blast-apply-args single-apply-args)))))
-    (dolist (arg (reverse single-apply-args) expression)
+    (dolist (arg (nreverse single-apply-args) expression)
       (setq expression `(shen/lambda ,arg ,expression)))
     (if blast-apply-args
         `(lambda ,blast-apply-args ,expression)
@@ -755,13 +844,17 @@
       (setq current-args (cdr current-args)))
     result))
 
+(declare-function shen/arity "ext:shen-klambda" (F))
+(declare-function shen/stoutput "ext:shen-klambda" ())
+
 (defun shen/internal/check-partial-application (f num-args)
-  (let ((arity (condition-case ex (shen/arity (shen/internal/unprefix-symbol f)) ('error -1))))
+  (let ((arity (condition-case nil (shen/arity (shen/internal/unprefix-symbol f)) (error -1))))
     (cond
      ((eq -1 arity) -1)
      ((= arity num-args) -1)
      ((> num-args arity) -1)
      (t arity))))
+
 ;; Function Application:2 ends here
 
 ;; [[file:shen-elisp.org::*Detecting Recursive Calls][Detecting Recursive Calls:1]]
@@ -769,14 +862,14 @@
   (if (not (consp ast))
       'shen/not-found
     (let ((lists-left-to-search `((() ,ast))) ;; (ref:lists-left-to-search)
-          (found 'shen/not-found))  ;; (ref:tail-calls-found)
+          (found 'shen/not-found))            ;; (ref:tail-calls-found)
       (while lists-left-to-search
         (let* ((search-candidate (car lists-left-to-search))
                (search-candidate-path (nth 0 search-candidate))
                (current-list (nth 1 search-candidate))
                (current-list-length (length current-list))
                (current-head (car current-list))
-               (push-if-list     ;; (ref:push-if-list)
+               (push-if-list ;; (ref:push-if-list)
                 (lambda (indexes)
                   (mapc
                    (lambda (index)
@@ -810,7 +903,7 @@
                        (lambda (predicate-action-index)
                          (list (nth 1 (nth 0 predicate-action-index))
                                (nth 1 predicate-action-index)))
-                       (shen/internal/filter  ;; (ref:cond-filter)
+                       (shen/internal/filter ;; (ref:cond-filter)
                         (lambda (predicate-action-pair)
                           (consp (nth 1 predicate-action-pair)))
                         (cdr current-list)
@@ -832,8 +925,7 @@
 
 ;; [[file:shen-elisp.org::*Detecting Function Application Context][Detecting Function Application Context:1]]
 (defun shen/start-of-function-chain (tail-call-path ast)
-  (let* ((from-the-top (reverse tail-call-path))
-         (current-from-top-path)
+  (let* ((current-from-top-path)
          (path-left-to-tail-call (reverse tail-call-path))
          (start tail-call-path) ;; (ref:start-accumulator)
          (locally-scoped))
@@ -890,12 +982,15 @@
                 (push (append tail-call-path (list 3)) accum))))))))
 ;; Getting the Tail Calls:1 ends here
 
+
 ;; [[file:shen-elisp.org::*Generating A TCO'ed Function][Generating A TCO'ed Function:1]]
 (defun shen/trampoline-body (ast)
   (let* ((args (nth 2 ast))
          (body (nth 3 ast))
          (tail-trampoline (make-symbol "tail-trampoline")))
-    `(cl-flet ((,tail-trampoline ,args ,body))
+    `(cl-flet ((,tail-trampoline ,args
+                 ,@(when args `((ignore ,@args)))
+                 ,body))
        (let ((result (funcall (function ,tail-trampoline) ,@args)))
          (while (vectorp result)
            (setq result (apply (function ,tail-trampoline) (aref result 0))))
@@ -947,13 +1042,20 @@
                             (progn
                               (setq not-in-tail-call (nth 1 tco-non-tco-pair))
                               (push funcalled-tco in-tail-call))))
-                        (dolist (path-tail-call in-tail-call nil)  ;;; (ref:Sub in the recurs marker)
+                        (dolist (path-tail-call in-tail-call nil) ;;; (ref:Sub in the recurs marker)
                           (shen/internal/modify-ast current-ast (list (nth 0 path-tail-call))
-                                                    (lambda (path current-ast) (nth 1 path-tail-call))))
+                                                    (lambda (_path _current-ast) (nth 1 path-tail-call))))
                         (setq current-ast (shen/internal/add-funcalls current-ast not-in-tail-call)) ;;; (ref:rest of the function applications)
                         (setq current-ast `(defun ,(nth 1 current-ast) ,(nth 2 current-ast) ,(shen/trampoline-body current-ast))))) ;;; (ref:write out the defun)
                   (setq current-ast (shen/internal/add-funcalls current-ast apply-function)))
-                current-ast)
+                (let ((fn-name (nth 1 current-ast))
+                      (fn-args (nth 2 current-ast))
+                      (fn-body (nth 3 current-ast)))
+                  (if fn-args
+                      `(defun ,fn-name ,fn-args
+                         (ignore ,@fn-args)
+                         ,fn-body)
+                    current-ast)))
             (progn
               (setq current-ast (shen/internal/add-funcalls current-ast apply-function))
               current-ast)))))))
@@ -991,7 +1093,7 @@
 ;; [[file:shen-elisp.org::*(Unused) Isolating and Filling][(Unused) Isolating and Filling:1]]
 (defun shen/make-holed-context (tail-call-path function-chain-path ast)
   (let* ((function-chain (shen/internal/get-element-at function-chain-path ast))
-         (tail-call (shen/internal/get-element-at tail-call-path ast))
+         ;; (tail-call (shen/internal/get-element-at tail-call-path ast))
          (tail-call-relative-path
           (shen/internal/path-slice tail-call-path 0
                                     (- (length tail-call-path)
@@ -1102,11 +1204,11 @@
           (and (eq (nth 0 current-list) 'shen/+)
                (or (eq (nth 1 current-list) 1)
                    (eq (nth 2 current-list) 1)))))
-   (lambda (accum current-list)
+   (lambda (_accum current-list)
      (if (eq (nth 1 current-list) 1)
          (list (nth 2 current-list) nil)
        (list (nth 1 current-list) nil)))
-   (lambda (accum remaining-chain)
+   (lambda (accum _remaining-chain)
      (list '1+ accum))))
 ;; Add 1+'s:1 ends here
 
@@ -1121,22 +1223,21 @@
           (and (eq (nth 0 current-list) 'shen/=)
                (or (eq (nth 1 current-list) 'nil)
                    (eq (nth 2 current-list) 'nil)))))
-   (lambda (accum current-list)
+   (lambda (_accum current-list)
      (if (eq (nth 1 current-list) 'nil)
          (list (nth 2 current-list) nil)
        (list (nth 1 current-list) nil)))
-   (lambda (accum remaining-chain)
+   (lambda (accum _remaining-chain)
      `(shen/internal/predicate->shen (null ,accum)))))
 ;; Nil Comparisons To Null:1 ends here
 
 ;; [[file:shen-elisp.org::*Performance][Performance:1]]
-(setq shen/internal/*performance-overrides*
+(defvar shen/internal/*performance-overrides*
       '((map . (defun shen/map (F Xs)
                  (mapcar (lambda (X)
                            (shen/internal/apply-higher-order-function F (list X)))
                          Xs)))
-        (shen.lazyderef . (defun shen/shen\.lazyderef
-                              (X ProcessN)
+        (shen.lazyderef . (defun shen/shen\.lazyderef (X ProcessN)
                             (let ((Current X)
                                   (KeepLooking t))
                               (while KeepLooking
@@ -1152,30 +1253,26 @@
         (shen.string->bytes . (defun shen/shen.string->bytes (S)
                                 (string-to-list S)))
         (sum . (defun shen/sum (Xs) (apply #'+ Xs)))
-        (hash . (defun shen/hash (N Div) (sxhash N)))
+        (hash . (defun shen/hash (N _Div) (sxhash N)))
         (shen.mod . (defun shen/shen.mod (N Div) (mod N Div)))
         (integer? . (defun shen/integer? (N) (shen/internal/predicate->shen (integerp N))))
         (abs . (defun shen/shen.abs (N) (abs N)))
         (nth . (defun shen/nth (I Xs) (nth I Xs)))
         (element? . (defun shen/element? (Element Xs)
                       (let ((SearchList Xs)
-                            (Found nil)
-                            (Length (length Xs))
-                            (Current 0))
+                            (Found nil))
                         (while (and (not Found) SearchList)
                           (setq Found (shen/internal/= Element (pop SearchList))))
                         (shen/internal/predicate->shen Found))))
-        (shen.compose . (defun shen/shen.compose
-                            (Fs X)
+        (shen.compose . (defun shen/shen.compose (Fs X)
                           (let ((Result X))
                             (dolist (F Fs Result)
                               (setq Result (funcall F Result))))))))
 ;; Performance:1 ends here
 
 ;; [[file:shen-elisp.org::*Performance][Performance:2]]
-(setq shen/internal/*dict-overrides*
-      '((shen.dict . (defun shen/shen\.dict
-                         (Size)
+(defvar shen/internal/*dict-overrides*
+      '((shen.dict . (defun shen/shen\.dict (Size)
                        (let ((Dict (shen/absvector 4))
                              (Contents (shen/absvector Size)))
                          (progn
@@ -1184,8 +1281,7 @@
                            (shen/address-> Dict 2 0)
                            (shen/address-> Dict 3 Contents)
                            Dict))))
-        (shen.dict-> . (defun shen/shen\.dict->
-                           (Dict Key Value)
+        (shen.dict-> . (defun shen/shen\.dict-> (Dict Key Value)
                          (let* ((Count (shen/shen\.dict-count Dict))
                                 (Contents (shen/<-address Dict 3))
                                 (Exists (shen/<-address Contents Key)))
@@ -1193,15 +1289,13 @@
                              (if (not Exists)
                                  (shen/address-> Dict 2 (1+ Count)))
                              (shen/address-> Contents Key Value)))))
-        (shen.<-dict . (defun shen/shen\.<-dict
-                           (Dict Key)
+        (shen.<-dict . (defun shen/shen\.<-dict (Dict Key)
                          (let* ((Contents (shen/<-address Dict 3))
                                 (Existing (shen/<-address Contents Key)))
                            (if (not Existing)
                                (shen/freeze (shen/simple-error "value not found"))
                              Existing))))
-        (shen.dict-rm . (defun shen/shen\.dict-rm
-                            (Dict Key)
+        (shen.dict-rm . (defun shen/shen\.dict-rm (Dict Key)
                           (let* ((Count (shen/shen\.dict-count Dict))
                                  (Contents (shen/<-address Dict 3))
                                  (Exists (shen/<-address Contents Key)))
@@ -1211,26 +1305,25 @@
                                 (remhash Key Contents)
                                 (shen/address-> Dict 2 (1- Count))
                                 Key)))))
-        (shen.dict-keys . (defun shen/shen\.dict-keys
-                              (Dict)
+        (shen.dict-keys . (defun shen/shen\.dict-keys (Dict)
                             (let* ((Contents (shen/<-address Dict 3)))
                               (hash-table-keys Contents))))
-        (shen.dict-values . (defun shen/shen\.dict-values
-                                (Dict)
+        (shen.dict-values . (defun shen/shen\.dict-values (Dict)
                               (let* ((Contents (shen/<-address Dict 3)))
                                 (hash-table-values Contents))))
-        (shen.dict-fold . (defun shen/shen\.dict-fold
-                              (F Dict Acc)
-                            (let ((Contents (shen/<-address Dict 3)))
-                              (progn
-                                (setq NewAcc Acc)
-                                (maphash
-                                 (lambda (Key Value)
-                                   (setq NewAcc (shen/internal/apply-higher-order-function F (list Key Value NewAcc))))
-                                 Contents)
-                                NewAcc))))
-        (put . (defun shen/put
-                   (X Pointer Y Dict)
+        (shen.dict-fold . (defun shen/shen.dict-fold (F Dict Acc)
+                            (let ((Contents (shen/<-address Dict 3))
+                                  (NewAcc Acc))
+                              (maphash
+                               (lambda (Key Value)
+                                 (setq NewAcc
+                                       (shen/internal/apply-higher-order-function F
+                                                                                  (list Key
+                                                                                        Value
+                                                                                        NewAcc))))
+                               Contents)
+                              NewAcc)))
+        (put . (defun shen/put (X Pointer Y Dict)
                  (let* ((Contents (shen/<-address Dict 3))
                         (X-Contents (shen/<-address Contents X)))
                    (if X-Contents
@@ -1242,16 +1335,14 @@
                        (puthash X X-Contents Contents)
                        (puthash Pointer Y X-Contents)
                        Y)))))
-        (unput . (defun shen/unput
-                     (X Pointer Dict)
+        (unput . (defun shen/unput (X Pointer Dict)
                    (let* ((Contents (shen/<-address Dict 3))
                           (X-Contents (shen/<-address Contents X)))
                      (progn
                        (if X-Contents
                            (remhash Pointer X-Contents))
                        X))))
-        (get . (defun shen/get
-                   (X Pointer Dict)
+        (get . (defun shen/get (X Pointer Dict)
                  (let* ((Contents (shen/<-address Dict 3))
                         (X-Contents (shen/<-address Contents X))
                         (Pointer-Contents (if X-Contents (shen/<-address X-Contents Pointer))))
@@ -1261,20 +1352,20 @@
 ;; Performance:2 ends here
 
 ;; [[file:shen-elisp.org::*Namespacing][Namespacing:1]]
-(setq shen/internal/*namespacing-overrides*
+(defvar shen/internal/*namespacing-overrides*
       '((function . (defun shen/function (S)
                       (shen/shen\.lookup-func
                        (shen/internal/unprefix-symbol S))))))
 ;; Namespacing:1 ends here
 
 ;; [[file:shen-elisp.org::*Bug Fixes][Bug Fixes:1]]
-(setq shen/internal/*bugfix-overrides*
+(defvar shen/internal/*bugfix-overrides*
       '((untrack . (defun shen/untrack (F)
                      (progn
-                       (shen/set shen.*tracking*
+                       (shen/set 'shen.*tracking*
                                  (shen/internal/delete-first-eq
                                   F
-                                  (shen/value shen.*tracking*)))
+                                  (shen/value 'shen.*tracking*)))
                        (shen/eval (shen/ps F)))))))
 ;; Bug Fixes:1 ends here
 
@@ -1305,7 +1396,7 @@
               table))
    overrides))
 
-(setq shen/*overrides*
+(defvar shen/*overrides*
       (let ((table (make-hash-table :test 'equal)))
         (shen/internal/add-overrides
          (append
@@ -1328,18 +1419,34 @@
           (shen/internal/parse-ast ast)))))
 ;; Evaluating Bootstrapped KLambda:1 ends here
 
+
 ;; [[file:shen-elisp.org::*Evaluating Bootstrapped KLambda][Evaluating Bootstrapped KLambda:2]]
 (defun shen/kl-to-buffer (X B)
-  (with-current-buffer B
-    (save-excursion
-      (goto-char (point-max))
-      (insert (pp-to-string
-               (shen/internal/nil-to-null
-                (shen/internal/add-1+
-                 (shen/internal/consolidate-tl
-                  (shen/internal/consolidate-@s
-                   (shen/internal/consolidate-cons
-                    (shen/patch-klambda X)))))))))))
+  (let* ((compiled-form
+          (shen/internal/nil-to-null
+           (shen/internal/add-1+
+            (shen/internal/consolidate-tl
+             (shen/internal/consolidate-@s
+              (shen/internal/consolidate-cons
+               (shen/patch-klambda X)))))))
+         (formatted
+          (with-temp-buffer
+            (prin1 compiled-form (current-buffer))
+            (goto-char (point-min))
+            (let ((pp-max-width nil))
+              (pp-buffer))
+            ;; Fix pp-buffer bugs that split '/\. or '\, across spaces/newlines
+            (goto-char (point-min))
+            (while (re-search-forward "'/[ \t\r\n]+\\." nil t)
+              (replace-match "'/\\\\." t t))
+            (goto-char (point-min))
+            (while (re-search-forward "'\\\\[ \t\r\n]+," nil t)
+              (replace-match "'\\," t t))
+            (buffer-string))))
+    (with-current-buffer B
+      (save-excursion
+        (goto-char (point-max))
+        (insert formatted "\n")))))
 ;; Evaluating Bootstrapped KLambda:2 ends here
 
 ;; [[file:shen-elisp.org::*Providing The Primitives][Providing The Primitives:1]]

@@ -1,8 +1,33 @@
+;; -*- lexical-binding: t -*-
 ;; [[file:shen-elisp.org::*Collecting KLambda files][Collecting KLambda files:1]]
 (require 'shen-primitives)
-(setq *klambda-directory-name* "KLambda")
-(setq *klambda-directory* (file-name-as-directory (concat (file-name-directory load-file-name) *klambda-directory-name*)))
-(setq *klambda-files*
+
+
+;; ---------------------------------------------------------------------------
+;; Code modifications:
+;; - All global-level setq are now defvar
+;; - Fix `shen/get-klambda-sexp-strings' unused var warning and improved.
+;; - Fix `shen/change-back' unused var warning and bug related to comparing
+;;   values in hash: they are string values and eql is used by default: it
+;;   should be equal.
+;; - Fix `shen/find-symbols' unused var warning for locally-scoped-symbols:
+;;   removed it.
+;; - Fix `compile-and-load': byte-compile-file takes only 1 argument.
+;; - Fix: add declaration for shen/repl
+;; - Fix: require subr-x
+;; - Fix: `eval-klambda-files' string: double quotes are now escaped.
+;;        Change generated code to support Emacs 29 where max-specpdl-size is deprecated.
+
+;; ---------------------------------------------------------------------------
+;;; Code
+
+(require 'subr-x)   ; use `hash-table-keys'
+
+(declare-function shen/repl "shen-repl" ())
+
+(defvar *klambda-directory-name* "KLambda")
+(defvar *klambda-directory* (file-name-as-directory (concat (file-name-directory load-file-name) *klambda-directory-name*)))
+(defvar *klambda-files*
       (mapcar (lambda (klFile) (concat *klambda-directory* klFile))
               '("toplevel.kl" "core.kl" "sys.kl" "dict.kl" "sequent.kl"
                 "yacc.kl" "reader.kl" "prolog.kl" "track.kl" "load.kl"
@@ -10,7 +35,7 @@
 ;; Collecting KLambda files:1 ends here
 
 ;; [[file:shen-elisp.org::*Modifying The Elisp Reader For KLambda][Modifying The Elisp Reader For KLambda:1]]
-(setq shen/*klambda-syntax-table*
+(defvar shen/*klambda-syntax-table*
       (let ((table (make-syntax-table lisp-mode-syntax-table)))
         (modify-syntax-entry 59 "_" table) ;; semi-colon
         (modify-syntax-entry ?, "_" table)
@@ -23,27 +48,25 @@
   (with-temp-buffer
     (insert-file-contents klambda-file)
     (with-syntax-table shen/*klambda-syntax-table*
-      (let* ((klambda-code (buffer-string))
-             (current-sexp-end (scan-lists 0 1 0))
-             (groups nil))
-        (progn
-          (while current-sexp-end
-            (let ((current-sexp-start (scan-lists current-sexp-end -1 0)))
-              (progn
-                (setq groups (nconc groups (list (buffer-substring current-sexp-start current-sexp-end))))
-                (setq current-sexp-end (scan-lists current-sexp-end 1 0)))))
-          groups)))))
+      (let ((current-sexp-end (scan-lists 0 1 0))
+            (groups nil))
+        (while current-sexp-end
+          (let ((current-sexp-start (scan-lists current-sexp-end -1 0)))
+            (push (buffer-substring current-sexp-start current-sexp-end) groups)
+            (setq current-sexp-end (scan-lists current-sexp-end 1 0))))
+        (nreverse groups)))))
 ;; Modifying The Elisp Reader For KLambda:1 ends here
 
+
 ;; [[file:shen-elisp.org::*Modifying The Elisp Reader For KLambda][Modifying The Elisp Reader For KLambda:2]]
-(setq shen/*illegal-character->spelling*
-      '((59 "_sneomlioccoilmoens")  ;; semicolon
+(defvar shen/*illegal-character->spelling*
+      '((59 "_sneomlioccoilmoens") ;; semicolon
         (?, "_caommmmoac")
-        (35 "_hhassshh")            ;; hash
+        (35 "_hhassshh") ;; hash
         (?' "_tkiccikt")
         (?` "_beatcokuqqukoctaeb")))
 
-(setq shen/*spelling->illegal-character*
+(defvar shen/*spelling->illegal-character*
       (mapcar #'reverse shen/*illegal-character->spelling*))
 ;; Modifying The Elisp Reader For KLambda:2 ends here
 
@@ -94,10 +117,9 @@
 
 ;; [[file:shen-elisp.org::*Modifying The Elisp Reader For KLambda][Modifying The Elisp Reader For KLambda:5]]
 (defun shen/change-back (symbol)
-  (let* ((original-length (length (symbol-name symbol)))
-         (string-left (symbol-name symbol))
+  (let* ((string-left (symbol-name symbol))
          (spelling->character
-          (let ((hash (make-hash-table)))
+          (let ((hash (make-hash-table :test 'equal)))
             (mapc (lambda (spelling-character)
                     (puthash (nth 0 spelling-character) (nth 1 spelling-character) hash))
                   shen/*spelling->illegal-character*)
@@ -117,7 +139,7 @@
       (let ((character-and-remaining (funcall get-character-and-remaining string-left)))
         (push (nth 0 character-and-remaining) reversed-result)
         (setq string-left (nth 1 character-and-remaining))))
-    (intern (apply #'concat (reverse reversed-result)))))
+    (intern (apply #'concat (nreverse reversed-result)))))
 ;; Modifying The Elisp Reader For KLambda:5 ends here
 
 ;; [[file:shen-elisp.org::*Modifying The Elisp Reader For KLambda][Modifying The Elisp Reader For KLambda:6]]
@@ -127,7 +149,6 @@
         (current-list sexp)
         (current-list-length (length sexp))
         (current-index 0)
-        (locally-scoped-symbols)
         (inner-lists))
     (while (or (< current-index current-list-length)
                inner-lists)
@@ -154,7 +175,7 @@
 ;; Modifying The Elisp Reader For KLambda:6 ends here
 
 ;; [[file:shen-elisp.org::*Iterating over KLambda Files][Iterating over KLambda Files:1]]
-(setq *temp-shen-buffer*
+(defvar *temp-shen-buffer*
       (find-file-noselect
        (concat (file-name-as-directory default-directory)
                (file-relative-name "shen-elisp.el"))))
@@ -173,10 +194,10 @@
 ;;   http://opensource.org/licenses/BSD-3-Clause
 
 ;; Keywords: shen elisp
-;; Package-Requires: ((emacs "24.4"))
+;; Package-Requires: ((emacs \"24.4\"))
 ;;; Commentary:
 
-;; This is an implemenatation of the Shen programming language in
+;; This is an implementation of the Shen programming language in
 ;; Elisp. The end goal is to provide:
 ;;
 ;; 1. An easy way to play with Shen with no other installation
@@ -191,31 +212,35 @@
 
 (require 'shen-primitives)
 (setq max-lisp-eval-depth 60000)
-(setq max-specpdl-size 13000)\n\n"
-                                  )
+(when (and (< emacs-major-version 29)
+           (boundp 'max-specpdl-size))
+  (with-no-warnings
+    (setq max-specpdl-size 13000)))\n\n")
       (goto-char (point-max))
       (dolist (klambda-file klambda-files nil)
         (eval-klambda-file klambda-file))
       (goto-char (point-max))
       (insert (format "%s\n" "(provide 'shen-elisp)"))
       (save-buffer))))
-(defun eval-klambda-file (klambda-file)
-  (dolist (klambda-sexp-string (shen/get-klambda-sexp-strings klambda-file) nil)
-    (eval-klambda-sexp-string klambda-sexp-string)))
+
 (defun eval-klambda-sexp-string (klambda-sexp-string)
   (let ((ast (shen/put-reserved-elisp-chars-back
               (read
                (shen/remove-reserved-elisp-characters
                 klambda-sexp-string)))))
     (shen/kl-to-buffer ast *temp-shen-buffer*)))
+
+(defun eval-klambda-file (klambda-file)
+  (dolist (klambda-sexp-string (shen/get-klambda-sexp-strings klambda-file) nil)
+    (eval-klambda-sexp-string klambda-sexp-string)))
 ;; Iterating over KLambda Files:1 ends here
 
 ;; [[file:shen-elisp.org::*The Runner][The Runner:1]]
 (defun compile-and-load (F)
   (byte-compile-file
    (concat (file-name-as-directory default-directory)
-           (file-relative-name F))
-   't))
+           (file-relative-name F))))
+
 (defun load-klambda () (eval-klambda-files *klambda-files*))
 (defun load-only ()
   (progn
@@ -232,3 +257,5 @@
     (add-to-list 'load-path default-directory)
     (shen/repl)))
 ;; The Runner:1 ends here
+
+;; ---------------------------------------------------------------------------
