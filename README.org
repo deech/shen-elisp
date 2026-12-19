@@ -2,6 +2,9 @@
 #+AUTHOR: Aditya Siram
 
 * Shen Elisp
+*This repository is archived and no longer maintained.*
+Please visit the new repository at [[https://github.com/pierre-rouleau/shen-elisp][pierre-rouleau/shen-elisp]] for active development.
+
 This is an implemenatation of the [[http://shenlanguage.org][Shen programming language]] in Elisp. The end goal is to provide:
 1. an easy way to play with Shen with no other [[Installation][installation]] hassle (assuming you use Emacs).
 2. a first-class development experience when writing Shen. The idea is that an
